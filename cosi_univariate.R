@@ -144,6 +144,66 @@ remotes::install_github(
 )
 
 library(weightedBernoulli)
+# Lexicographic key of the exact sum a + b (twice the midpoint).
+# Finite input, IEEE-754 binary64, round to nearest. For a sum that would
+# overflow, its sign orders it outside all finite sums; halve before summing.
+.cosi_midpoint_key <- function(a, b) {
+  a <- as.double(a)
+  b <- as.double(b)
+  s <- a + b
+  group <- integer(length(a))
+  overflow <- is.infinite(s)
+  group[overflow] <- sign(s[overflow])
+  a[overflow] <- a[overflow] / 2
+  b[overflow] <- b[overflow] / 2
+
+  # FastTwoSum: |large| >= |small| and no overflow in their sum.
+  swap <- abs(a) < abs(b)
+  large <- a
+  small <- b
+  large[swap] <- b[swap]
+  small[swap] <- a[swap]
+  hi <- large + small
+  lo <- small - (hi - large)
+  list(group = group, hi = hi, lo = lo)
+}
+
+# One adjacent binary64 number in the indicated direction (-1 or +1).
+# Explicit little-endian bytes make this independent of host byte order.
+.cosi_next_double <- function(x, direction) {
+  stopifnot(length(x) == 1L, is.finite(x), direction %in% c(-1, 1))
+  if (x == 0) return(direction * .Machine$double.xmin * .Machine$double.eps)
+  bits <- as.integer(writeBin(as.double(x), raw(), size = 8L, endian = "little"))
+  increment <- if (sign(x) == direction) 1L else -1L
+  for (i in seq_len(8L)) {
+    z <- bits[i] + increment
+    if (z >= 0L && z <= 255L) {
+      bits[i] <- z
+      break
+    }
+    bits[i] <- if (z < 0L) 255L else 0L
+  }
+  readBin(as.raw(bits), "double", n = 1L, size = 8L, endian = "little")
+}
+
+# Return a representable outward endpoint. If the exact endpoint is not
+# representable, the outward endpoint is strictly outside it and can be open.
+.cosi_midpoint_endpoint <- function(group, hi, lo, closed, lower) {
+  if (is.infinite(hi)) return(list(value = hi, closed = FALSE))
+  mid <- if (group == 0L) hi / 2 else hi
+  # Halving can itself round in the subnormal region; there the sum is exact.
+  direction <- if (group == 0L && mid + mid != hi) {
+    sign(hi - (mid + mid))
+  } else {
+    sign(lo)
+  }
+  if (direction == 0) return(list(value = mid, closed = closed))
+  if ((lower && direction < 0) || (!lower && direction > 0)) {
+    mid <- .cosi_next_double(mid, direction)
+  }
+  list(value = mid, closed = FALSE)
+}
+
 cosi_sym <- function(w, h, c = NULL, alpha = 0.05, seed = NULL) {
 	if (!is.null(seed)){
 		set.seed(seed)
@@ -158,20 +218,40 @@ cosi_sym <- function(w, h, c = NULL, alpha = 0.05, seed = NULL) {
 				randomized = TRUE, two.sided = TRUE, draw = TRUE)
 	} 
 	c <- unname(cal$kappa)
-	u <- runif(B, -1, 1) 
-	o <- order(w, u) 
+	# Unique absolute jitter ranks and independent fair signs avoid
+	# artificial jitter ties from a finite-precision uniform RNG.
+	u <- as.double(sample.int(B)) * sample(c(-1, 1), B, replace = TRUE)
+	o <- order(w, u)
 	x <- cbind(w, u)[o, , drop = FALSE]
 	ij <- which(upper.tri(matrix(0, B, B), diag = TRUE), arr.ind = TRUE)
-	A <- (x[ij[, 1], , drop = FALSE] + x[ij[, 2], , drop = FALSE]) / 2
-	weight <- diff(c(0, h))[ij[, 2] - ij[, 1] + 1]
-	o <- order(A[, 1], A[, 2])
-	A <- rbind(c(-Inf, 0), A[o, , drop = FALSE], c(Inf, 0))
+	i <- ij[, 1]
+	j <- ij[, 2]
+	key <- .cosi_midpoint_key(x[i, 1], x[j, 1])
+	jitter <- x[i, 2] + x[j, 2]
+	weight <- diff(c(0, h))[j - i + 1]
+	o <- order(key$group, key$hi, key$lo, jitter, method = "radix")
+	A <- rbind(c(-2, -Inf, 0, 0),
+	           cbind(key$group[o], key$hi[o], key$lo[o], jitter[o]),
+	           c(2, Inf, 0, 0))
 	weight <- c(0, weight[o], 0)
-	L <- if (c < 0) A[1, ] else A[c(which(cumsum(weight) > c), nrow(A))[1], ]
-	H <- if (c < 0) A[nrow(A), ] else A[tail(c(1, which(rev(cumsum(rev(weight))) > c)), 1), ]
-	closed <- c(L[2] < 0, H[2] > 0)
-	list(CI = unname(c(L[1], H[1])), closed = unname(closed),
-			empty = unname(L[1] > H[1] || (L[1] == H[1] && !all(closed))),
+	li <- if (c < 0) 1L else c(which(cumsum(weight) > c), nrow(A))[1]
+	ui <- if (c < 0) nrow(A) else tail(c(1, which(rev(cumsum(rev(weight))) > c)), 1)
+	L <- A[li, ]
+	H <- A[ui, ]
+	lower_closed <- L[4] < 0
+	upper_closed <- H[4] > 0
+	exact_empty <- li > ui ||
+	  (all(L[1:3] == H[1:3]) && !(lower_closed && upper_closed))
+	lo <- .cosi_midpoint_endpoint(L[1], L[2], L[3], lower_closed, TRUE)
+	hi <- .cosi_midpoint_endpoint(H[1], H[2], H[3], upper_closed, FALSE)
+	CI <- c(lo$value, hi$value)
+	closed <- c(lo$closed, hi$closed)
+	# Preserve genuine emptiness even when outward rounding enlarges a gap.
+	if (exact_empty && CI[1] <= CI[2]) {
+	  CI <- rep(CI[1], 2L)
+	  closed <- c(FALSE, FALSE)
+	}
+	list(CI = unname(CI), closed = unname(closed), empty = unname(exact_empty),
 			c = c, exact = cal$exact, calibration = cal)
 }
 
